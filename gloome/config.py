@@ -4,7 +4,7 @@ import json
 import traceback
 
 from sys import exit
-from typing import Dict
+from typing import Any, Dict, Optional
 
 from gloome.utils import *
 
@@ -75,6 +75,7 @@ class Config:
                 for error_type, error in self.CALCULATED_ARGS.err_list:
                     print(f'{error_type}: {error}')
                 print(self.USAGE)
+                self.write_error_result()
                 exit(1)
 
     def get_selected_files(self) -> Dict[str, bool]:
@@ -128,6 +129,22 @@ class Config:
 
         return f'{type(exception).__name__}: {exception}'
 
+    def write_error_result(self) -> None:
+        """
+        Write result.json describing the failure, so the web app can show the error instead of finding no results.
+        Never raises: this runs while the job is already failing.
+        """
+        try:
+            message = '\n'.join(f'{error_type}: {error}' for error_type, error in self.CALCULATED_ARGS.err_list)
+            result = {'action_name': 'error', 'title': self.PROCESS_ID,
+                      'error_message': message or 'The job failed.'}
+            with open(self.OUT_DIR.joinpath('result.json'), 'w', encoding='utf-8') as file:
+                file.write(json.dumps(result))
+            self.JOB_LOGGER.info(f'\n\tJob failed, error written to result.json:\n\t{message}\n')
+        except Exception:
+            if self.JOB_LOGGER is not None:
+                self.JOB_LOGGER.info(f'Failed to write the error result -> {traceback.format_exc()}')
+
     def execute_calculation(self):
         if not self.CALCULATED_ARGS.err_list and self.DEFAULT_ACTIONS.get('calculate_tree', False):
             self.execute_action(self.ACTIONS.calculate_tree, self.CALCULATED_ARGS.newick_tree)
@@ -152,6 +169,7 @@ class Config:
         if self.CALCULATED_ARGS.err_list:
             for error_type, error in self.CALCULATED_ARGS.err_list:
                 print(f'{error_type}: {error}')
+            self.write_error_result()
             exit(1)
 
     def check_arguments_for_errors(self) -> bool:
@@ -213,7 +231,8 @@ class Config:
                                         self.CURRENT_ARGS.file_all_nodes_fasta,
                                         self.CURRENT_ARGS.file_phylogenetic_distance_matrix_svg,
                                         self.CURRENT_ARGS.file_sequence_identity_matrix_svg,
-                                        self.CURRENT_ARGS.file_binary_mapping_svg))
+                                        self.CURRENT_ARGS.file_binary_mapping_svg,
+                                        self.CURRENT_ARGS.optimization_method))
 
         if not self.CALCULATED_ARGS.err_list and self.VALIDATION_ACTIONS.get('set_root', False):
             try:
@@ -241,7 +260,9 @@ class Config:
                                            is_optimize_pi_average=self.CURRENT_ARGS.is_optimize_pi_average,
                                            is_optimize_alpha=self.CURRENT_ARGS.is_optimize_alpha,
                                            is_optimize_bl=self.CURRENT_ARGS.is_optimize_bl,
-                                           is_optimize_bl_per_branch=self.CURRENT_ARGS.is_optimize_bl_per_branch)
+                                           is_optimize_bl_per_branch=self.CURRENT_ARGS.is_optimize_bl_per_branch,
+                                           optimization_method=self.CURRENT_ARGS.optimization_method)
+                self.log_parameter_optimization(self.CALCULATED_ARGS.newick_tree.parameter_optimization)
             except ValueError:
                 self.CALCULATED_ARGS.err_list.append((f'MSA error',
                                                       f'Wrong MSA format. Please provide MSA in FASTA format.'))
@@ -277,6 +298,28 @@ class Config:
             self.JOB_LOGGER.info(f'Verification completed successfully\n')
 
         return not self.CALCULATED_ARGS.err_list
+
+    def log_parameter_optimization(self, record: Optional[Dict[str, Any]]) -> None:
+        """Log how the BL coefficient / pi_1 / alpha were fitted, and say plainly when one ended on a bound."""
+        if not record or not record.get('fitted parameters'):
+            return
+        values = ', '.join(f'{name}={record[name]:.6g} (bounds {record[f"{name} bounds"][0]:.3g}-'
+                           f'{record[f"{name} bounds"][1]:.3g})' for name in record['fitted parameters'])
+        steps = record.get('iterations', record.get('rounds'))
+        self.JOB_LOGGER.info(f'Parameter optimization ({record["method"]}): {values}; log-likelihood '
+                             f'{record["start log-likelihood"]:.4f} -> {record["log-likelihood"]:.4f} in {steps} '
+                             f'{"iterations" if "iterations" in record else "rounds"}'
+                             f'{"" if record["converged"] else " (did not converge)"}')
+        meaning = {'coefficient_bl': ('the data show almost no change on this tree',
+                                      'the characters are saturated: the scale of the tree cannot be estimated'),
+                   'alpha': ('the rate variation among characters cannot be estimated (rates very unequal)',
+                             'no detectable rate variation among characters'),
+                   'pi_1': ('almost no character is present', 'almost every character is present')}
+        for name in record['at bounds']:
+            lower, upper = record[f'{name} bounds']
+            side = 0 if abs(record[name] - lower) <= abs(record[name] - upper) else 1
+            self.JOB_LOGGER.info(f'Note: {name} ended on its {("lower", "upper")[side]} bound '
+                                 f'({(lower, upper)[side]:.3g}): {meaning[name][side]}.')
 
     def enable_default_actions(self):
         self.DEFAULT_ACTIONS.update({
@@ -368,6 +411,12 @@ class Config:
                             f'of one coefficient (takes precedence over is_optimize_bl) and write '
                             f'BranchLengthModels.tsv. Default is {int(self.CURRENT_ARGS.is_optimize_bl_per_branch)}.',
                             default=int(self.CURRENT_ARGS.is_optimize_bl_per_branch))
+        parser.add_argument('--optimization_method', dest='optimization_method', type=str, required=False,
+                            choices=[method for method, _ in OPTIMIZATION_METHODS],
+                            help=f'Specify how the BL coefficient, pi_1 and alpha are fitted (optional): "joint" (all '
+                            f'at once) or "cyclic" (one at a time, repeated until the log-likelihood stops '
+                            f'improving). Default is "{self.CURRENT_ARGS.optimization_method}".',
+                            default=self.CURRENT_ARGS.optimization_method)
         parser.add_argument('--is_do_not_use_copap', dest='is_do_not_use_copap', type=int, required=False,
                             help=f'Specify is_do_not_use_copap (optional). Default is '
                             f'{int(self.CURRENT_ARGS.is_do_not_use_copap)}.',
@@ -516,3 +565,12 @@ class Config:
         self.enable_default_actions()
 
         return args
+
+    @staticmethod
+    def get_new_process_id():
+        return f'{round(time())}{randint(1000, 9999)}'
+
+    @staticmethod
+    def get_text(file_path: Union[Path, str]) -> str:
+        with open(file_path, 'r', encoding='utf-8') as f:
+            return f.read().strip()

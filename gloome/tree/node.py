@@ -1,5 +1,6 @@
 import numpy as np
 
+from attrs import define
 from typing import Optional, Dict, Union, List, Tuple, Any, Set
 from scipy.linalg import expm
 from scipy.special import logsumexp
@@ -13,6 +14,7 @@ eps = 5e-324
 scaling_threshold = 1e-100
 
 
+@define(init=False, eq=False, repr=False)
 class Node:
     father: Optional['Node']
     children: List['Node']
@@ -51,7 +53,7 @@ class Node:
     site_pattern_index: Optional[np.ndarray]
     up_log_scale: Optional[np.ndarray]
     down_log_scale: Optional[np.ndarray]
-    aliases = Dict[str, str]
+    aliases: Dict[str, str]
 
     def __init__(self, name: Optional[str]) -> None:
         self.father = None
@@ -447,13 +449,14 @@ class Node:
 
         return p_identity, p_mutation
 
-    def node_to_json(self) -> Dict[str, Union[str, List[Any], float, np.float64, np.ndarray]]:
-        dict_json = {'name': self.name, 'distance': f'{float(self.distance_to_father)}'}
+    def node_to_json(self, taking_into_coefficient: bool = True
+                     ) -> Dict[str, Union[str, List[Any], float, np.float64, np.ndarray]]:
+        dict_json = {'name': self.name, 'distance': f'{float(self.get_distance_to_father(taking_into_coefficient))}'}
 
         if self.children:
             dict_json.update({'children': []})
             for child in self.children:
-                dict_json['children'].append(child.node_to_json())
+                dict_json['children'].append(child.node_to_json(taking_into_coefficient=taking_into_coefficient))
 
         return dict_json
 

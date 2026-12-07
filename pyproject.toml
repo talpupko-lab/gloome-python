@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gloome"
-version = "2.0.7"
+version = "2.0.9"
 description = "GLOOME: Gain Loss Mapping Engine"
 readme = "README.md"
 requires-python = ">=3.9"
 authors = [{ name="Rodion Polonskyi", email="rodion@tauex.tau.ac.il" }, ]
 
 dependencies = [
+    "attrs>=23.1.0",
     "biopython>=1.85",
-    "d3blocks>=1.4.11",
     "matplotlib>=3.7",
     "networkx>=3.0",
     "numpy>=1.20,<2.0",
@@ -26,7 +26,7 @@ dependencies = [
 where = ["."]
 
 [tool.setuptools.package-data]
-"gloome" = ["data/**/*"]
+"gloome.tree.templates" = ["*.html", "*.css", "*.js"]
 
 [tool.setuptools]
 include-package-data = true

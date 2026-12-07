@@ -41,6 +41,12 @@ gloome
 │   │   ├── __init__.py
 │   │   └── service_functions.py
 │   ├── tree
+│   │   ├── templates
+│   │   │   ├── __init__.py
+│   │   │   ├── d3.v7.js
+│   │   │   ├── draw_tree.js
+│   │   │   ├── interactive_tree_template.html
+│   │   │   └── tree.css
 │   │   ├── __init__.py
 │   │   ├── node.py
 │   │   ├── npencoder.py
@@ -147,7 +153,8 @@ Model parameters:
         Number of discrete gamma rate categories, between 1 and 16. Default is 4.
 
     --coefficient_bl <type=float>
-        Scaling coefficient applied to all branch lengths, between 0.1 and 10. Default is 1.0.
+        Scaling coefficient applied to all branch lengths, between 0.00001 and 100000. Default is 1.0.
+        When it is optimized, its bounds follow the input tree (see "Parameter optimization" below).
 
     --branch_length_min_bound <type=float>
         Minimum branch length, between 0.0001 and 1. Default is 0.0001.
@@ -172,7 +179,29 @@ Model parameters:
         Optimize every branch length separately by maximum likelihood, instead of one coefficient (0/1).
         When set, it replaces --is_optimize_bl. Slower than the
         coefficient. Default is 0.
+
+    --optimization_method <type=str>
+        How the branch-length coefficient, π1 and α are fitted: 'joint' (all at once) or 'cyclic' (one at a time,
+        repeated until the log-likelihood stops improving). Default is 'joint'.
 ```
+
+#### Parameter optimization
+
+The branch-length coefficient, π1 and α trade off against each other (mostly the coefficient against α), so fitting
+them one at a time only once can stop well short of the maximum likelihood. Two methods reach it:
+
+* `joint` (default; web form: **optimization method**): all of them at once (L-BFGS-B; the coefficient and α on a
+  log scale), from the input values and from the values after one round of the cyclic method; the better fit is kept.
+* `cyclic`: the coefficient, π1 and α one at a time, repeated until a round gains less than 0.000001 log-likelihood
+  units. Usually slower on large data.
+
+Both use the same bounds and reach the same optimum. The coefficient's bounds are set from the input tree, so they do
+not depend on its units (substitutions per site, millions of years, ...): the scaled tree's mean root-to-tip distance
+must be between 0.001 and 20 expected changes per character. For example, a tree in millions of years that is 15.6
+deep allows coefficients of 0.000064-1.28; a tree 0.5 deep allows 0.002-40. π1 is kept between 0.001 and 0.999 and α
+between 0.1 and 20. The job log reports the fitted values, the log-likelihood before and after, and any parameter that
+ended on a bound: a coefficient on its upper bound means the characters are saturated (the scale of the tree cannot be
+estimated), on its lower bound that the data show almost no change.
 
 CoPAP parameters:
 
@@ -353,11 +382,57 @@ Each note gives the actual numbers of the run, for example: "Showing the 2,000,0
 q-value) out of N: cut due to the table size limit of 2,000,000 rows.", where N is the number of pairs tested in
 that run.
 
+### Interactive tree HTML
+
+| File                   | Contents                                                                                                            |
+|------------------------|---------------------------------------------------------------------------------------------------------------------|
+| `InteractiveTree.html` | Standalone interactive tree that opens in a browser (off by default).                                               |
+
+How to use `InteractiveTree.html`:
+
+#### Interactive tree
+
+* Node colors: red = root, orange = internal node, green = leaf.
+* **Hover over a node** to see a short summary of the node in a tooltip. The node grows and changes color.
+* **Hover over a branch** to see a short summary of the branch in a tooltip. The branch turns dark red.
+* **Click a node** to open the **Node information** table below the tree.
+* **Click a branch** to open the **Branch information** table below the tree.
+* Zoom with the mouse wheel or a two-finger trackpad pinch, and drag to move the tree.
+* **show distance to parent** writes each branch length next to its node.
+* **show radial tree** switches between a rectangular and a circular layout.
+* **Position** shows a single position on the tree (see below). **all** returns to all positions.
+* **Save as PNG** downloads the tree as it is shown at that moment: the layout (rectangular or radial), zoom and pan,
+branch lengths if shown, and, in the single-position view, the colours, labels and legend. The image is saved at
+3× the on-screen size on a white background, as `tree_view.png`, or `tree_view_POS_<position>.png` in the
+single-position view. Zoom in before saving to get a close-up of part of a large tree.
+
+#### Single-position view
+
+Enter a position in the **Position** field to see the evolution of that one character on the tree. Positions are
+numbered from 0, as in the result tables (`POS` column and `Index` row); the field accepts 0 to (MSA length − 1).
+Clear the field or click **all** to show all positions again.
+
+* **Nodes** are coloured by their state at that position, with the same colours as `BinaryMapping.svg`: salmon = `1`
+  (present), white = `0` (absent), grey = missing data. The state is written above each node; for internal nodes it is
+  followed by the posterior probability of that state, for example `1 (0.97)`.
+* **Branches** are coloured by the event on them, from the `Ancestral Comparison` of the node below: green = gain,
+  red = loss, light salmon = presence kept, light grey = absence kept. Gains and losses are drawn thicker.
+* **Branch labels** give the posterior probability of a gain (`G 0.83`) and/or a loss (`L 0.12`) on the branch,
+  when it is at least 0.05 (the same cut-off as `BranchPositionProbabilities.tsv`). Branches with smaller
+  probabilities have no label.
+* A **legend** in the corner of the tree shows the position and the colours.
+* The hover tooltips and the **Node information** / **Branch information** tables show only that position, with its
+  number in the `Index` row.
+* Zoom and pan are kept while you switch from one position to another. A new result or switching to/from the radial layout starts
+  again from the default view.
+
+Some uses: follow where a gene family was gained or lost, check how certain the reconstruction is at the internal
+nodes, or look at a pair of positions from `Coevolution.tsv` one after the other.
+
 ### Other files
 
 | File                   | Contents                                                                                                                                                     |
 |------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `InteractiveTree.html` | Standalone interactive tree that opens in a browser (off by default).                                                                                        |
 | `VisualTree.png`       | Static picture of the tree (off by default).                                                                                                                 |
 | `notes.json`           | Notes for the outputs that were capped or simplified, see [Notes on capped outputs](#notes-on-capped-outputs). Written only when there is at least one note. |                    
 | `*.log`                | Log of the run, with parameters and timings.                                                                                                                 |

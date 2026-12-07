@@ -5,11 +5,14 @@ import matplotlib.pyplot as plt
 import seaborn as sns
 import re
 import gc
+import shutil
+import json
 
-from json import loads, dumps
+from operator import attrgetter
+from contextlib import ExitStack
 from pathlib import Path
-from d3blocks import D3Blocks
-from typing import Optional, List, Union, Dict, Tuple, Set, Any, Callable
+from importlib.resources import files, as_file
+from typing import Optional, List, Union, Dict, Tuple, Set, Any, Callable, Sequence
 from Bio import Phylo, AlignIO
 from Bio.Phylo.NewickIO import Writer
 from scipy.stats import gamma, pearsonr, distributions, beta as sp_beta, kstest
@@ -29,6 +32,14 @@ eps = 5e-324
 eps2 = 1e-10
 branch_length_starts_quantity = 5
 branch_length_max_rounds = 10
+optimization_methods = ('joint', 'cyclic')
+# The coefficient of branch lengths is bounded through the tree it produces: the scaled tree's mean root-to-tip
+# distance (expected changes per character) must lie in this range, whatever units the input tree is in.
+scaled_tree_depth_bounds = (1e-3, 20.0)
+# Used when the input tree has no usable branch lengths.
+default_coefficient_bl_bounds = (0.1, 10.0)
+alpha_bounds = (0.1, 20.0)
+pi_1_bounds = (0.001, 0.999)
 
 
 class Tree:
@@ -68,7 +79,10 @@ class Tree:
     site_patterns_source: Optional[Tuple[Tuple[str, ...], int]] = None
     branch_length_starts: Optional[List[Dict[str, Any]]] = None
     single_coefficient_fit: Optional[Dict[str, Any]] = None
-    branch_length_bounds = (1e-4, 2.0)
+    parameter_optimization: Optional[Dict[str, Any]] = None
+    coefficient_bl_bounds: Tuple[float, float] = default_coefficient_bl_bounds
+    branch_length_bounds: Tuple[Union[float, np.float64, int], ...] = (1e-4, 2.0)
+    d3_structure: Optional[List[Any]] = None
 
     def __init__(self, data: Optional[Union[str, Node]] = None, node_name: Optional[str] = None, **kwargs) -> None:
         """
@@ -92,11 +106,15 @@ class Tree:
             bl_starts_quantity (int, optional): `None` (default) -- starting points of the per-branch optimization;
                 `None` means `branch_length_starts_quantity`
             seed (int, optional): `None` (default)
+            optimization_method (str, optional): `None` (default) -- how the coefficient of branch lengths, pi_1 and
+                alpha are fitted: 'joint' (all at once) or 'cyclic' (one at a time, repeated until the
+                log-likelihood stops improving); `None` means 'joint'. See `optimize_parameters`.
         """
         available_parameters = {'data', 'node_name', 'msa', 'categories_quantity', 'alpha', 'beta', 'pi_0', 'pi_1',
                                 'coefficient_bl', 'branch_length_min_bound', 'branch_length_max_bound',
                                 'is_optimize_pi', 'is_optimize_pi_average', 'is_optimize_alpha', 'is_optimize_bl',
-                                'is_optimize_bl_per_branch', 'bl_starts_quantity', 'seed'}
+                                'is_optimize_bl_per_branch', 'bl_starts_quantity', 'seed',
+                                'optimization_method'}
         invalid_parameters = set(kwargs.keys()) - available_parameters
         for key in invalid_parameters:
             del kwargs[key]
@@ -128,7 +146,8 @@ class Tree:
         self.coevolution_notes = {}
         self.log_likelihood = self.likelihood = 0.0
         self.site_pattern_index = self.pattern_weights = self.leaf_pattern_vectors = self.site_patterns_source = None
-        self.branch_length_starts = self.single_coefficient_fit = None
+        self.branch_length_starts = self.single_coefficient_fit = self.parameter_optimization = None
+        self.coefficient_bl_bounds = default_coefficient_bl_bounds
 
         self.calculated_ancestor_sequence = self.calculated_tree = self.calculated_likelihood = False
 
@@ -232,7 +251,8 @@ class Tree:
                       is_optimize_bl: Optional[bool] = None,
                       is_optimize_bl_per_branch: Optional[bool] = None,
                       bl_starts_quantity: Optional[int] = None,
-                      seed: Optional[int] = None) -> None:
+                      seed: Optional[int] = None,
+                      optimization_method: Optional[str] = None) -> None:
 
         if seed is not None:
             np.random.seed(seed)
@@ -258,17 +278,15 @@ class Tree:
         branch_length_min_bound = branch_length_min_bound if branch_length_min_bound else self.branch_length_bounds[0]
         branch_length_max_bound = branch_length_max_bound if branch_length_max_bound else self.branch_length_bounds[1]
         self.branch_length_bounds = (branch_length_min_bound, branch_length_max_bound)
+        self.coefficient_bl_bounds = self.get_coefficient_bl_bounds()
 
         if is_optimize_bl_per_branch:
             self.optimize_branch_lengths_and_parameters(is_optimize_pi, is_optimize_pi_average, is_optimize_alpha,
-                                                        bl_starts_quantity, seed=seed)
+                                                        bl_starts_quantity, seed=seed,
+                                                        optimization_method=optimization_method)
         else:
-            self.optimize_coefficient_bl(is_optimize_bl)
-            self.optimize_pi(is_optimize_pi, is_optimize_pi_average)
-            self.optimize_alpha(is_optimize_alpha)
-
-            if (is_optimize_alpha or is_optimize_pi or is_optimize_pi_average) and is_optimize_bl:
-                self.optimize_coefficient_bl(is_optimize_bl)
+            self.optimize_parameters(is_optimize_bl, is_optimize_pi, is_optimize_pi_average, is_optimize_alpha,
+                                     optimization_method)
 
         self.set_all(categories_quantity=self.categories_quantity, alpha=self.alpha, pi_1=self.pi_1,
                      coefficient_bl=self.coefficient_bl)
@@ -800,6 +818,23 @@ class Tree:
             self.clean_all()
             self.calculate_up()
 
+    def get_d3_structure(self, size_factors: Tuple[int, int] = (9, 6),
+                         recalculate: bool = False,
+                         taking_into_coefficient: bool = True) -> List[Any]:
+        if any((recalculate, self.d3_structure is None)):
+            self.d3_structure = [self.get_json_structure(taking_into_coefficient=taking_into_coefficient),
+                                 self.get_json_structure(taking_into_coefficient=taking_into_coefficient,
+                                                         return_table=True),
+                                 self.get_columns_list_for_sorting(),
+                                 {'Size factor': min(1 + self.get_leaves_count() // size_factors[0], size_factors[1])},
+                                 self.get_json_structure(taking_into_coefficient=taking_into_coefficient,
+                                                         return_table=True,
+                                                         mode='branch'),
+                                 self.get_columns_list_for_sorting(mode='branch'),
+                                 {'Sequence length': len(tuple(self.msa.values())[0])}]
+
+        return self.d3_structure
+
     def get_fasta_text(self, msa: Optional[Dict[str, str]] = None, with_internal_nodes: Optional[bool] = None) -> str:
         if with_internal_nodes:
             result = ''.join(f'>{n.name}\n{n.sequence}\n' for n in self.all_nodes_objects).strip()
@@ -837,59 +872,61 @@ class Tree:
                     dict_row.update({key: table[key][row]})
                 dict_json.update({table[column_name][row]: dict_row})
         else:
-            dict_json = self.root.node_to_json()
+            dict_json = self.root.node_to_json(taking_into_coefficient=taking_into_coefficient)
 
-        return loads(dumps(dict_json, cls=NpEncoder))
+        return json.loads(json.dumps(dict_json, cls=NpEncoder))
 
     def tree_to_fasta_file(self, file_name: str = 'file.fasta', with_internal_nodes: Optional[bool] = None) -> str:
         fasta_text = self.get_fasta_text(with_internal_nodes=with_internal_nodes)
 
         return self.write_file(file_name, fasta_text)
 
-    def tree_to_phylogenetic_distance_matrix(self, file_name: str = 'PhylogeneticDistanceMatrix.svg') -> str:
-        def gat_all_parents(cur_leaf: Node) -> Dict[str, Node]:
-            parents = dict()
+    def tree_to_phylogenetic_distance_matrix(self, file_name: str = 'PhylogeneticDistanceMatrix.svg',
+                                             taking_into_coefficient: bool = True) -> str:
+        def get_all_parents(cur_leaf: Node) -> Set[Node]:
+            parents = set()
             father = cur_leaf.father
-            while father:
-                parents.update({father.name: father})
+            while father is not None:
+                parents.add(father)
                 father = father.father
-
             return parents
 
-        def gat_common_parent(parents: Dict[str, Node], cur_leaf: Node) -> Node:
+        def get_common_parent(parents: Set[Node], cur_leaf: Node) -> Node:
             father = cur_leaf.father
-            while father:
-                cur_parent = parents.get(father.name, None)
-                if cur_parent:
-                    return cur_parent
+            while father is not None:
+                if father in parents:
+                    return father
                 father = father.father
 
         self.make_dir(file_name)
+        attr_name = 'distance_to_root_taking_into_coefficient' if taking_into_coefficient else 'distance_to_root'
+        get_dist = attrgetter(attr_name)
+
         num_leaves = len(self.leaves_objects)
         fontsize = min((12 * max((1, round(num_leaves // 10))), 14 * max((1, round(self.msa_length // 10)))))
         alignment = AlignIO.read(StringIO(self.get_fasta_text()), 'fasta')
         labels = [record.id for record in alignment]
 
-        rows = dict()
-        for row_name in labels:
-            cur_leaf_row = self.all_nodes.get(row_name)
-            all_parents = gat_all_parents(cur_leaf_row)
-            row = dict()
-            for col_name in labels:
-                if col_name != row_name:
-                    cur_leaf_col = self.all_nodes.get(col_name)
-                    common_parent = gat_common_parent(all_parents, cur_leaf_col)
-                    distance_to_root = common_parent.distance_to_root
-                    distance = cur_leaf_row.distance_to_root + cur_leaf_col.distance_to_root - 2 * distance_to_root
-                else:
-                    distance = 0.0
-                row.update({col_name: distance})
+        nodes = [self.all_nodes[label] for label in labels]
+        root_dists = [get_dist(node) for node in nodes]
 
-            rows.update({row_name: row})
+        n = len(labels)
+        dist_matrix = np.zeros((n, n), dtype=np.float64)
 
-        df = pd.DataFrame(
-            data=rows,
-        )
+        for i in range(n):
+            row_node = nodes[i]
+            row_dist = root_dists[i]
+            all_parents = get_all_parents(row_node)
+
+            for j in range(i + 1, n):
+                common_parent = get_common_parent(all_parents, nodes[j])
+                lca_dist = get_dist(common_parent)
+                distance = row_dist + root_dists[j] - 2.0 * lca_dist
+
+                dist_matrix[i, j] = distance
+                dist_matrix[j, i] = distance
+
+        df = pd.DataFrame(data=dist_matrix, index=labels, columns=labels)
 
         self._save_matrix_heatmap(df, file_name, num_leaves, fontsize, fmt='.4f',
                                   title='Phylogenetic Distance Matrix\n(Species Pairwise Evolutionary Distances)')
@@ -1646,6 +1683,85 @@ class Tree:
 
         return file_name
 
+    def tree_to_interactive_html(self,
+                                 file_name: str = 'InteractiveTree.html',
+                                 template_path: Optional[Path] = None,
+                                 css_paths: Optional[Sequence[Path]] = None,
+                                 js_paths: Optional[Sequence[Path]] = None,
+                                 taking_into_coefficient: bool = True) -> str:
+        self.make_dir(file_name)
+        pkg_templates = files("gloome.tree.templates")
+
+        with ExitStack() as stack:
+            resolved_template: Path = (
+                Path(template_path) if template_path is not None
+                else stack.enter_context(as_file(pkg_templates / 'interactive_tree_template.html'))
+            )
+
+            resolved_css: List[Path] = (
+                [Path(p) for p in css_paths] if css_paths is not None
+                else [stack.enter_context(as_file(pkg_templates / 'tree.css'))]
+            )
+
+            resolved_js: List[Path] = (
+                [Path(p) for p in js_paths] if js_paths is not None
+                else [
+                    stack.enter_context(as_file(pkg_templates / 'd3.v7.js')),
+                    stack.enter_context(as_file(pkg_templates / 'draw_tree.js')),
+                ]
+            )
+
+            template = resolved_template.read_text(encoding='utf-8')
+            tokens = re.split(r'(<!-- INJECT_CSS -->|<!-- INJECT_DATA -->|<!-- INJECT_JS -->)', template)
+            data_list = self.get_d3_structure(taking_into_coefficient=taking_into_coefficient)
+            out_path = Path(file_name)
+
+            with out_path.open('w', encoding='utf-8') as out:
+                for token in tokens:
+                    if token == '<!-- INJECT_CSS -->':
+                        for css_path in resolved_css:
+                            out.write('<style>\n')
+                            self.copy_chunked(css_path, out)
+                            out.write('\n</style>\n')
+
+                    elif token == '<!-- INJECT_DATA -->':
+                        out.write('<script id="tree-json-data" type="application/json">\n')
+                        self.stream_json_list(data_list, out)
+                        out.write('\n</script>\n')
+
+                    elif token == '<!-- INJECT_JS -->':
+                        for js_path in resolved_js:
+                            out.write('<script>\n')
+                            self.copy_chunked(js_path, out)
+                            out.write('\n</script>\n')
+
+                    else:
+                        out.write(token)
+
+        return file_name
+
+    @staticmethod
+    def copy_chunked(src_path: Path, dst_file, chunk_size: int = 1024 * 1024):
+        """Copies CSS/JS files in 1 MB chunks to minimize RAM usage."""
+        with src_path.open('r', encoding='utf-8') as src:
+            shutil.copyfileobj(src, dst_file, length=chunk_size)
+
+    @staticmethod
+    def stream_json_list(data_iterable: Sequence[Dict[str, Any]], dst_file):
+        """Streams a list of dictionaries into compact JSON with minimal memory overhead."""
+        encoder = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'))
+        dst_file.write('[')
+        first = True
+        for item in data_iterable:
+            if not first:
+                dst_file.write(',')
+            first = False
+            for chunk in encoder.iterencode(item):
+                if '</' in chunk:
+                    chunk = chunk.replace('</', '<\\/')
+                dst_file.write(chunk)
+        dst_file.write(']')
+
     @staticmethod
     def _strongest_correlations(centered: np.ndarray, norms: np.ndarray, max_rows: int
                                 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray], int]:
@@ -1687,13 +1803,13 @@ class Tree:
     def attributes_to_tsv(self, file_name: str = 'TreeAttributes.tsv', sep: str = '\t') -> str:
 
         self.make_dir(file_name)
-        data = loads(dumps({'π1 value': self.pi_1,
-                            'Γ distribution α value': self.alpha,
-                            'number of rate categories': self.categories_quantity,
-                            'coefficient of branch lengths': self.coefficient_bl,
-                            'rate vector': self.rate_vector,
-                            'alphabet': self.alphabet,
-                            'log likelihood': self.log_likelihood}, cls=NpEncoder))
+        data = json.loads(json.dumps({'π1 value': self.pi_1,
+                                      'Γ distribution α value': self.alpha,
+                                      'number of rate categories': self.categories_quantity,
+                                      'coefficient of branch lengths': self.coefficient_bl,
+                                      'rate vector': self.rate_vector,
+                                      'alphabet': self.alphabet,
+                                      'log likelihood': self.log_likelihood}, cls=NpEncoder))
         df = pd.DataFrame({k: ((v, ) if isinstance(v, (set, tuple, list)) else v) for k, v in data.items()
                            if v is not None}, index=[0])
         df.to_csv(file_name, sep=sep, index=False, float_format='%.8f', chunksize=50000)
@@ -1792,72 +1908,6 @@ class Tree:
 
         return file_names
 
-    def tree_to_interactive_html(self, file_name: str = 'InteractiveTree.svg', taking_into_coefficient: bool = True
-                                 ) -> str:
-        self.make_dir(file_name)
-        self.calculate_tree()
-        self.calculate_ancestral_sequence()
-        size_factor = min(1 + self.get_leaves_count() // 9, 6)
-        columns, lists, decimals = self.get_columns(mode='tree_html', taking_into_coefficient=taking_into_coefficient)
-        df = self.tree_to_table(columns=columns, distance_type=float, filters={'node_type': ['leaf', 'node', 'root']},
-                                list_type=list, taking_into_coefficient=taking_into_coefficient, lists=lists,
-                                decimals=decimals)
-        df_copy = df.copy()
-        del df['sequence'], df['node_type'], df['prob_characters']
-        df = df.iloc[1:]
-
-        d3 = D3Blocks(verbose='critical', chart='tree', frame=False)
-        d3.set_node_properties(df)
-
-        d3.font = {'size': 12}
-        d3.hierarchy = [i for i in range(1, len(df_copy.T.count()) + 1)]
-        d3.title = 'Phylogenetic tree'
-        d3.filepath = file_name
-        d3.figsize = (500, 500)
-        d3.showfig, d3.overwrite, d3.reset_properties, d3.save_button = True, True, True, True
-        d3.notebook = False
-        d3.config = d3.chart.set_config(config=d3.config, filepath=d3.filepath, font=d3.font, title=d3.title,
-                                        margin={'top': 20, 'right': 40, 'bottom': 20, 'left': 40},
-                                        showfig=d3.showfig, overwrite=d3.overwrite, figsize=d3.figsize,
-                                        reset_properties=d3.reset_properties, notebook=d3.notebook,
-                                        hierarchy=d3.hierarchy, save_button=d3.save_button)
-
-        colors = ['crimson', 'orangered', 'darkorange', 'gold', 'yellowgreen', 'forestgreen', 'mediumturquoise',
-                  'dodgerblue', 'slateblue', 'darkviolet']
-        colors_as = {'A': 'crimson', 'L': 'darkorange', 'G': 'forestgreen', 'P': 'slateblue'}
-        for i in df_copy.T:
-            ancestral_sequence = ''
-            sequence = ''.join([self.draw_cell_html_table(colors[self.get_integer(self.get_shown_character(j))], j)
-                                for j in df_copy['sequence'][i]])
-            sequence = self.draw_row_html_table('Sequence', sequence)
-            probability_coefficient = ''.join([self.draw_cell_html_table(colors[self.get_integer(j)], f'{j:.3f}')
-                                              for j in df_copy['prob_characters'][i]])
-            probability_coefficient = self.draw_row_html_table('Probability coefficient', probability_coefficient)
-            if df_copy['node_type'][i] != 'root':
-                ancestral_sequence = ''.join([self.draw_cell_html_table(colors_as[self.get_shown_character(j)], j)
-                                              for j in df_copy['ancestral_sequence'][i]])
-                ancestral_sequence = self.draw_row_html_table('Ancestral Comparison', ancestral_sequence)
-            if df_copy['node_type'][i] != 'leaf':
-                if df_copy['node_type'][i] == 'node':
-                    d3.node_properties.get(df_copy['target'][i])['color'] = 'darkorange'
-                    d3.node_properties.get(df_copy['target'][i])['size'] = 15 / size_factor
-                if df_copy['node_type'][i] == 'root':
-                    d3.node_properties.get(df_copy['target'][i])['color'] = 'firebrick'
-                    d3.node_properties.get(df_copy['target'][i])['size'] = 20 / size_factor
-            else:
-                d3.node_properties.get(df_copy['target'][i])['color'] = 'forestgreen'
-                d3.node_properties.get(df_copy['target'][i])['size'] = 10 / size_factor
-            distance = f'<td class="h7 w-auto text-center">{df_copy["weight"][i]}</td>'
-            info = (f'{self.draw_row_html_table("Distance", distance)}{sequence}{probability_coefficient}'
-                    f'{ancestral_sequence}')
-            d3.node_properties.get(df_copy['target'][i])['tooltip'] = self.draw_html_table(info)
-            d3.font.update({'type': 'Anonymous Pro'})
-
-        d3.set_edge_properties(df)
-        d3.show()
-
-        return file_name
-
     def tree_to_graph(self, file_name: str = 'graph.svg', file_extensions: Optional[Union[str, Tuple[str, ...]]] = None
                       ) -> Union[str, Dict[str, str]]:
         file_extensions = self.check_file_extensions_tuple(file_extensions, 'png')
@@ -1918,10 +1968,167 @@ class Tree:
         return -self.get_log_likelihood()
 
     def optimize_coefficient_bl(self, is_optimize_bl: Optional[bool] = None) -> None:
+        """1-D search for the coefficient on a log scale: its bounds can span several orders of magnitude."""
         if is_optimize_bl:
-            self.coefficient_bl = self.optimize(func=self.coefficient_bl_optimization, bracket=(1, ), bounds=(0.1, 10),
-                                                result_fild='x')
+            log_coefficient_bl = self.optimize(func=lambda x: self.coefficient_bl_optimization(np.exp(x)),
+                                               bracket=(0.0, ), bounds=tuple(np.log(self.coefficient_bl_bounds)),
+                                               result_fild='x')
+            self.coefficient_bl = float(np.exp(log_coefficient_bl))
             self.set_vars()
+
+    def get_coefficient_bl_bounds(self) -> Tuple[float, float]:
+        """
+        Bounds of the coefficient of branch lengths, set by the tree it produces: the scaled tree's mean root-to-tip
+        distance, in expected changes per character, must lie within `scaled_tree_depth_bounds`. This makes the
+        bounds independent of the input tree's units (substitutions per site, millions of years, ...): e.g. a tree in
+        millions of years, 15.6 deep, allows coefficients 0.000064-1.28; a tree 0.5 deep allows 0.002-40.
+        Falls back to `default_coefficient_bl_bounds` when the tree has no positive branch lengths.
+        """
+        leaves = self.leaves_objects or self.get_leaves()
+        depth = float(np.mean([leaf.distance_to_root for leaf in leaves])) if leaves else 0.0
+        if not np.isfinite(depth) or depth <= 0.0:
+            return default_coefficient_bl_bounds
+
+        return scaled_tree_depth_bounds[0] / depth, scaled_tree_depth_bounds[1] / depth
+
+    @staticmethod
+    def check_optimization_method(optimization_method: Optional[str] = None) -> str:
+        optimization_method = optimization_methods[0] if not optimization_method else (
+            str(optimization_method).strip().lower())
+        if optimization_method not in optimization_methods:
+            raise ValueError(f'Unknown optimization method "{optimization_method}": use one of '
+                             f'{", ".join(optimization_methods)}.')
+
+        return optimization_method
+
+    def get_parameter_bounds(self) -> Dict[str, Tuple[float, float]]:
+        return {'coefficient_bl': tuple(self.coefficient_bl_bounds), 'pi_1': pi_1_bounds, 'alpha': alpha_bounds}
+
+    def get_model_parameters(self) -> Dict[str, float]:
+        return {'coefficient_bl': float(self.coefficient_bl), 'pi_1': float(self.pi_1), 'alpha': float(self.alpha)}
+
+    def set_model_parameters(self, parameters: Dict[str, Union[float, np.float64]]) -> None:
+        """Set any of coefficient_bl / pi_1 / alpha and rebuild the P-matrices."""
+        self.clean_all()
+        if 'coefficient_bl' in parameters:
+            self.set_coefficient_bl(float(parameters['coefficient_bl']))
+        if 'pi_1' in parameters:
+            self.set_pi(pi_1=float(parameters['pi_1']))
+        if 'alpha' in parameters:
+            self.set_gamma_distribution_categories_vector(float(parameters['alpha']))
+        self.set_vars()
+
+    def optimize_parameters(self, is_optimize_bl: Optional[bool] = None, is_optimize_pi: Optional[bool] = None,
+                            is_optimize_pi_average: Optional[bool] = None, is_optimize_alpha: Optional[bool] = None,
+                            optimization_method: Optional[str] = None, tolerance: float = 1e-6,
+                            max_rounds: int = 1000) -> Dict[str, Any]:
+        """
+        Maximum-likelihood coefficient of branch lengths, pi_1 and alpha (each only when asked for).
+        `is_optimize_pi_average` sets pi_1 from the data (share of 1s among known characters); it is not fitted.
+
+        optimization_method:
+            'joint' (default): every free parameter at once, with L-BFGS-B (the coefficient and alpha on a log
+                scale), from two starts -- the current values, and the values after one cyclic round -- keeping the
+                better fit.
+            'cyclic': one parameter at a time (coefficient, pi_1, alpha; 1-D bounded searches), repeated until a round
+                gains less than `tolerance` log-likelihood units, for at most `max_rounds` rounds. The parameters
+                trade off against each other (mostly the coefficient against alpha), so this can take many rounds.
+
+        Both methods use the same bounds (`get_parameter_bounds`) and reach the same optimum when it is inside them.
+        A parameter that ends on a bound is listed in 'at bounds': for the coefficient, the lower bound means the
+        data show almost no change on this tree and the upper one that the characters are saturated; for alpha, that
+        the data cannot estimate the rate variation.
+
+        Returns (and stores as `parameter_optimization`): the method, the fitted values, the start and final
+        log-likelihood, the iterations (joint) or rounds (cyclic), whether it converged, and the parameters on a bound.
+        """
+        optimization_method = self.check_optimization_method(optimization_method)
+        if is_optimize_pi_average and not is_optimize_pi:
+            self.optimize_pi(False, True)
+
+        names = [name for name, is_free in (('coefficient_bl', is_optimize_bl), ('pi_1', is_optimize_pi),
+                                            ('alpha', is_optimize_alpha)) if is_free]
+        bounds = self.get_parameter_bounds()
+        # Start inside the bounds (e.g. the default coefficient 1 is outside them for a tree in millions of years).
+        self.set_model_parameters({name: float(np.clip(self.get_model_parameters()[name], *bounds[name]))
+                                   for name in names})
+        start_log_likelihood = float(self.get_log_likelihood())
+        if not names:
+            iterations, converged = 0, True
+        elif optimization_method == 'cyclic':
+            iterations, converged = self.optimize_parameters_cyclically(names, tolerance, max_rounds)
+        else:
+            iterations, converged = self.optimize_parameters_jointly(names, tolerance)
+
+        parameters = self.get_model_parameters()
+        at_bounds = [name for name in names if any(np.isclose(parameters[name], bound, rtol=1e-3, atol=0.0)
+                                                   for bound in bounds[name])]
+        self.parameter_optimization = {'method': optimization_method,
+                                       'fitted parameters': names,
+                                       **{name: parameters[name] for name in names},
+                                       **{f'{name} bounds': bounds[name] for name in names},
+                                       'start log-likelihood': start_log_likelihood,
+                                       'log-likelihood': float(self.get_log_likelihood()),
+                                       'iterations' if optimization_method == 'joint' else 'rounds': iterations,
+                                       'converged': converged,
+                                       'at bounds': at_bounds}
+
+        return self.parameter_optimization
+
+    def optimize_parameters_cyclically(self, names: Sequence[str], tolerance: float = 1e-6,
+                                       max_rounds: int = 1000) -> Tuple[int, bool]:
+        """Coefficient, pi_1, alpha one at a time, repeated until a round gains less than `tolerance`."""
+        previous_log_likelihood = float(self.get_log_likelihood())
+        rounds, converged = 0, False
+        for rounds in range(1, max_rounds + 1):
+            self.optimize_coefficient_bl('coefficient_bl' in names)
+            self.optimize_pi('pi_1' in names)
+            self.optimize_alpha('alpha' in names)
+            current_log_likelihood = float(self.get_log_likelihood())
+            if len(names) == 1 or current_log_likelihood - previous_log_likelihood < tolerance:
+                converged = True
+                break
+            previous_log_likelihood = current_log_likelihood
+
+        return rounds, converged
+
+    def optimize_parameters_jointly(self, names: Sequence[str], tolerance: float = 1e-6) -> Tuple[int, bool]:
+        """Every free parameter at once with L-BFGS-B; see `optimize_parameters`."""
+        bounds = self.get_parameter_bounds()
+        on_log_scale = np.asarray([name != 'pi_1' for name in names])
+        lower = np.asarray([bounds[name][0] for name in names], dtype=np.float64)
+        upper = np.asarray([bounds[name][1] for name in names], dtype=np.float64)
+        x_bounds = list(zip(np.where(on_log_scale, np.log(lower), lower), np.where(on_log_scale, np.log(upper), upper)))
+
+        def to_x(parameters: Dict[str, float]) -> np.ndarray:
+            values = np.clip([parameters[name] for name in names], lower, upper)
+            return np.where(on_log_scale, np.log(values), values)
+
+        def from_x(x: np.ndarray) -> Dict[str, float]:
+            values = np.clip(np.where(on_log_scale, np.exp(x), x), lower, upper)
+            return dict(zip(names, values))
+
+        def negative_log_likelihood(x: np.ndarray) -> float:
+            self.set_model_parameters(from_x(x))
+            return -float(self.get_log_likelihood())
+
+        # Start 1: the current values. Start 2: one cyclic round, so the joint fit is never worse than that.
+        starts = [self.get_model_parameters()]
+        self.optimize_parameters_cyclically(names, max_rounds=1)
+        starts.append(self.get_model_parameters())
+
+        best = None
+        for start in starts:
+            x0 = to_x(start)
+            scale = max(abs(negative_log_likelihood(x0)), 1.0)
+            result = minimize(negative_log_likelihood, x0, method='L-BFGS-B', bounds=x_bounds,
+                              options={'ftol': tolerance / scale, 'gtol': 1e-6, 'maxiter': 1000, 'eps': 1e-7})
+            if best is None or result.fun < best.fun:
+                best = result
+
+        self.set_model_parameters(from_x(best.x))
+
+        return int(best.nit), bool(best.success)
 
     def get_branch_log_likelihood_gradient(self) -> np.ndarray:
         """
@@ -2035,7 +2242,8 @@ class Tree:
                                                is_optimize_alpha: Optional[bool] = None,
                                                starts_quantity: Optional[int] = None,
                                                max_rounds: int = branch_length_max_rounds, tolerance: float = 1e-2,
-                                               seed: Optional[int] = None) -> None:
+                                               seed: Optional[int] = None,
+                                               optimization_method: Optional[str] = None) -> None:
         """
         Per-branch lengths with pi_1 / alpha, from several starting points; the best fit is kept. The likelihood
         over branch lengths has several local optima, so the starts are: the input lengths; the single-coefficient
@@ -2044,7 +2252,8 @@ class Tree:
 
         From each start, branch lengths and pi_1 / alpha are optimized in turn until a round gains less than
         `tolerance` log-likelihood units, for at most `max_rounds` rounds. (Optimizing pi_1 and alpha inside the
-        same L-BFGS-B run converged worse: they trade off strongly against the branch lengths.)
+        same L-BFGS-B run converged worse: they trade off strongly against the branch lengths.) pi_1 / alpha, and the
+        single-coefficient fit, use `optimization_method` (see `optimize_parameters`).
 
         `branch_length_starts` records every start: its log-likelihood, rounds, and whether it converged (the gain
         fell below `tolerance`, or -- without pi_1 / alpha -- L-BFGS-B converged) rather than hitting a cap.
@@ -2058,11 +2267,7 @@ class Tree:
         input_state = (self.get_branch_lengths(), self.pi_1, self.alpha)
         starts = [('input lengths', input_state)]
 
-        self.optimize_coefficient_bl(True)
-        self.optimize_pi(is_optimize_pi, is_optimize_pi_average)
-        self.optimize_alpha(is_optimize_alpha)
-        if optimizes_parameters:
-            self.optimize_coefficient_bl(True)
+        self.optimize_parameters(True, is_optimize_pi, is_optimize_pi_average, is_optimize_alpha, optimization_method)
         coefficient_bl = self.coefficient_bl
         single_state = (input_state[0] * coefficient_bl, self.pi_1, self.alpha)
         self.set_parameters_state(*single_state)
@@ -2070,7 +2275,8 @@ class Tree:
                                        'alpha': self.alpha, 'coefficient_bl': coefficient_bl,
                                        'branch_lengths': single_state[0],
                                        'is_optimize_pi': bool(is_optimize_pi or is_optimize_pi_average),
-                                       'is_optimize_alpha': bool(is_optimize_alpha)}
+                                       'is_optimize_alpha': bool(is_optimize_alpha),
+                                       'parameter optimization': self.parameter_optimization}
 
         if starts_quantity > 1:
             starts.append(('single coefficient', single_state))
@@ -2088,8 +2294,8 @@ class Tree:
                 if not optimizes_parameters:
                     break
 
-                self.optimize_pi(is_optimize_pi, is_optimize_pi_average)
-                self.optimize_alpha(is_optimize_alpha)
+                self.optimize_parameters(False, is_optimize_pi, is_optimize_pi_average, is_optimize_alpha,
+                                         optimization_method)
                 self.set_all(categories_quantity=self.categories_quantity, alpha=self.alpha, pi_1=self.pi_1,
                              coefficient_bl=self.coefficient_bl)
                 current_log_likelihood = self.get_log_likelihood()
@@ -2107,6 +2313,8 @@ class Tree:
 
         self.set_parameters_state(*best_state[1])
         self.get_log_likelihood()
+        # In per-branch mode `parameter_optimization` describes the single-coefficient fit, the nested model.
+        self.parameter_optimization = self.single_coefficient_fit['parameter optimization']
 
     def get_free_parameters_count(self, per_branch: bool, is_optimize_pi: Optional[bool] = None,
                                   is_optimize_alpha: Optional[bool] = None) -> int:
@@ -2204,14 +2412,15 @@ class Tree:
 
     def optimize_alpha(self, is_optimize_alpha: Optional[bool] = None) -> None:
         if is_optimize_alpha:
-            self.alpha = self.optimize(func=self.alpha_optimization, bracket=(0.5, ), bounds=(0.1, 20), result_fild='x')
+            self.alpha = self.optimize(func=self.alpha_optimization, bracket=(0.5, ), bounds=alpha_bounds,
+                                       result_fild='x')
             self.set_gamma_distribution_categories_vector(self.alpha)
             self.set_vars()
 
     def optimize_pi(self, is_optimize_pi: Optional[bool] = None, is_optimize_pi_average: Optional[bool] = None,
                     mode: int = 1) -> None:
         if is_optimize_pi:
-            self.pi_1 = self.optimize(func=self.pi_optimization, bracket=(0.5, ), bounds=(0.001, 0.999), args=(mode, ),
+            self.pi_1 = self.optimize(func=self.pi_optimization, bracket=(0.5, ), bounds=pi_1_bounds, args=(mode, ),
                                       result_fild='x')
             self.set_vars()
 
@@ -2806,7 +3015,7 @@ class Tree:
             result = {'List for sorting': ['Parent node', 'Child node', 'Branch length', 'Gain probability',
                                            'Loss probability']}
 
-        return loads(dumps(result, cls=NpEncoder).replace(f'\'', r'"'))
+        return result
 
     @staticmethod
     def get_random_name(lenght: int = 24) -> str:
@@ -2836,12 +3045,13 @@ class Tree:
                     return alphabet
 
     @staticmethod
-    def find_dict_in_iterable(iterable: List[Union[Dict[str, Union[float, np.float64, bool, str, np.ndarray,
-                                             List[float], List[np.float64]]], Node]], key: str,
+    def find_dict_in_iterable(data_iterable: List[Union[Dict[str, Union[float, np.float64, bool, str, np.ndarray,
+                                                  List[float], List[np.float64]]], Node]],
+                              key: str,
                               value: Optional[Union[float, bool, str, List[float]]] = None
                               ) -> Dict[str, Union[float, np.float64, bool, str, np.ndarray, List[float],
                                         List[np.float64]]]:
-        for index, dictionary in enumerate(iterable):
+        for index, dictionary in enumerate(data_iterable):
             if key in dictionary and (True if value is None else dictionary[key] == value):
                 return dictionary
 

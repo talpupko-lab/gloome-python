@@ -5,10 +5,13 @@ from pathlib import Path
 from importlib.resources import files
 
 from gloome.tree.tree import Tree
-from gloome.services.service_functions import check_data, execute_all_actions
+from gloome.services.service_functions import check_data, execute_all_actions, OPTIMIZATION_METHODS
 
-ROOTING_METHODS = [('mad', 'Minimal Ancestor Deviation'), ('mvr', 'Minimum Variance Rooting'),
-                   ('midpoint', 'Midpoint Rooting'), ('outgroup', 'Outgroup Rooting')]
+ROOTING_METHODS = [('mad', 'Minimal Ancestor Deviation'),
+                   ('mvr', 'Minimum Variance Rooting'),
+                   ('midpoint', 'Midpoint Rooting'),
+                   ('outgroup', 'Outgroup Rooting'),
+                   ]
 IS_PRODUCTION = True
 MAX_CONTENT_LENGTH = 16 * 1000 * 1000 * 1000
 PREFIX = '/'
@@ -96,6 +99,8 @@ DEFAULT_FORM_ARGUMENTS = {
     'is_optimize_alpha': True,
     'is_optimize_bl': True,
     'is_optimize_bl_per_branch': False,
+    'optimization_method': OPTIMIZATION_METHODS[0][0],
+    'optimization_methods': OPTIMIZATION_METHODS,
     'is_do_not_use_copap': False,
     'file_interactive_tree_html': False,
     'file_newick_tree_png': False,
@@ -207,6 +212,9 @@ USAGE = '''\tRequired parameters:
 \t\t\tSpecify is_optimize_bl. Default is 1.
 \t\t--is_optimize_bl_per_branch <type=int> 
 \t\t\tSpecify is_optimize_bl_per_branch. Default is 0.
+\t\t--optimization_method <type=str> 
+\t\t\tSpecify how the BL coefficient, pi_1 and alpha are fitted: joint (all at once) or cyclic (one at a time, 
+\t\t\trepeated until the log-likelihood stops improving). Default is joint.
 \t\t--file_interactive_tree_html <type=int> 
 \t\t\tSpecify file_interactive_tree_html. Default is 0.
 \t\t--file_newick_tree_png <type=int> 
